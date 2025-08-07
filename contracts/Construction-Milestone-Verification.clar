@@ -7,6 +7,12 @@
 (define-constant ERR-MILESTONE-NOT-READY (err u105))
 (define-constant ERR-INVALID-MILESTONE (err u106))
 
+(define-data-var next-claim-id uint u1)
+(define-constant INSURANCE-FUND (as-contract tx-sender))
+(define-constant ERR-INSURANCE-EXISTS (err u200))
+(define-constant ERR-INVALID-COVERAGE (err u201))
+(define-constant ERR-CLAIM-NOT-VALID (err u202))
+
 (define-map projects
   { project-id: uint } 
   {
@@ -206,4 +212,122 @@
 
 (define-read-only (get-next-project-id)
   (var-get next-project-id)
+)
+
+(define-map milestone-insurance
+  { project-id: uint, milestone-id: uint }
+  {
+    policy-holder: principal,
+    coverage-amount: uint,
+    premium-paid: uint,
+    coverage-type: (string-ascii 20),
+    created-at: uint,
+    active: bool
+  }
+)
+
+(define-map insurance-claims
+  { project-id: uint, milestone-id: uint, claim-id: uint }
+  {
+    claimant: principal,
+    claim-amount: uint,
+    claim-reason: (string-ascii 50),
+    filed-at: uint,
+    status: (string-ascii 20),
+    processed-at: (optional uint)
+  }
+)
+
+(define-public (purchase-milestone-insurance (project-id uint) (milestone-id uint) (coverage-amount uint) (coverage-type (string-ascii 20)))
+  (let (
+    (milestone (unwrap! (map-get? milestones { project-id: project-id, milestone-id: milestone-id }) ERR-NOT-FOUND))
+    (premium (/ coverage-amount u20))
+    (current-block stacks-block-height)
+  )
+    (asserts! (is-none (map-get? milestone-insurance { project-id: project-id, milestone-id: milestone-id })) ERR-INSURANCE-EXISTS)
+    (asserts! (> coverage-amount u0) ERR-INVALID-COVERAGE)
+    (asserts! (<= coverage-amount (get amount milestone)) ERR-INVALID-COVERAGE)
+    
+    (try! (stx-transfer? premium tx-sender INSURANCE-FUND))
+    
+    (map-set milestone-insurance
+      { project-id: project-id, milestone-id: milestone-id }
+      {
+        policy-holder: tx-sender,
+        coverage-amount: coverage-amount,
+        premium-paid: premium,
+        coverage-type: coverage-type,
+        created-at: current-block,
+        active: true
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (file-insurance-claim (project-id uint) (milestone-id uint) (claim-amount uint) (claim-reason (string-ascii 50)))
+  (let (
+    (insurance (unwrap! (map-get? milestone-insurance { project-id: project-id, milestone-id: milestone-id }) ERR-NOT-FOUND))
+    (milestone (unwrap! (map-get? milestones { project-id: project-id, milestone-id: milestone-id }) ERR-NOT-FOUND))
+    (claim-id (var-get next-claim-id))
+    (current-block stacks-block-height)
+  )
+    (asserts! (get active insurance) ERR-INVALID-STATE)
+    (asserts! (is-eq tx-sender (get policy-holder insurance)) ERR-UNAUTHORIZED)
+    (asserts! (<= claim-amount (get coverage-amount insurance)) ERR-INVALID-COVERAGE)
+    (asserts! (or (is-eq (get status milestone) "disputed") (> current-block (get deadline milestone))) ERR-CLAIM-NOT-VALID)
+    
+    (map-set insurance-claims
+      { project-id: project-id, milestone-id: milestone-id, claim-id: claim-id }
+      {
+        claimant: tx-sender,
+        claim-amount: claim-amount,
+        claim-reason: claim-reason,
+        filed-at: current-block,
+        status: "pending",
+        processed-at: none
+      }
+    )
+    
+    (var-set next-claim-id (+ claim-id u1))
+    (ok claim-id)
+  )
+)
+
+(define-public (process-insurance-claim (project-id uint) (milestone-id uint) (claim-id uint) (approve bool))
+  (let (
+    (claim (unwrap! (map-get? insurance-claims { project-id: project-id, milestone-id: milestone-id, claim-id: claim-id }) ERR-NOT-FOUND))
+    (insurance (unwrap! (map-get? milestone-insurance { project-id: project-id, milestone-id: milestone-id }) ERR-NOT-FOUND))
+    (current-block stacks-block-height)
+  )
+    (asserts! (is-eq (get status claim) "pending") ERR-INVALID-STATE)
+    
+    (if approve
+      (begin
+        (try! (as-contract (stx-transfer? (get claim-amount claim) tx-sender (get claimant claim))))
+        (map-set milestone-insurance
+          { project-id: project-id, milestone-id: milestone-id }
+          (merge insurance { active: false })
+        )
+      )
+      true
+    )
+    
+    (map-set insurance-claims
+      { project-id: project-id, milestone-id: milestone-id, claim-id: claim-id }
+      (merge claim { 
+        status: (if approve "approved" "denied"),
+        processed-at: (some current-block)
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-milestone-insurance (project-id uint) (milestone-id uint))
+  (map-get? milestone-insurance { project-id: project-id, milestone-id: milestone-id })
+)
+
+(define-read-only (get-insurance-claim (project-id uint) (milestone-id uint) (claim-id uint))
+  (map-get? insurance-claims { project-id: project-id, milestone-id: milestone-id, claim-id: claim-id })
 )
