@@ -331,3 +331,97 @@
 (define-read-only (get-insurance-claim (project-id uint) (milestone-id uint) (claim-id uint))
   (map-get? insurance-claims { project-id: project-id, milestone-id: milestone-id, claim-id: claim-id })
 )
+
+(define-map contractor-ratings
+  { contractor: principal }
+  {
+    total-projects: uint,
+    completed-milestones: uint,
+    disputed-milestones: uint,
+    on-time-completions: uint,
+    total-value: uint,
+    rating: uint
+  }
+)
+
+(define-map verifier-ratings
+  { verifier: principal }
+  {
+    total-verifications: uint,
+    disputed-decisions: uint,
+    upheld-decisions: uint,
+    response-time-avg: uint,
+    rating: uint
+  }
+)
+
+(define-private (update-contractor-rating (contractor principal) (milestone-amount uint) (on-time bool) (disputed bool))
+  (let (
+    (current-rating (default-to { total-projects: u0, completed-milestones: u0, disputed-milestones: u0, on-time-completions: u0, total-value: u0, rating: u50 }
+                    (map-get? contractor-ratings { contractor: contractor })))
+    (new-completed (+ (get completed-milestones current-rating) u1))
+    (new-disputed (if disputed (+ (get disputed-milestones current-rating) u1) (get disputed-milestones current-rating)))
+    (new-on-time (if on-time (+ (get on-time-completions current-rating) u1) (get on-time-completions current-rating)))
+    (new-value (+ (get total-value current-rating) milestone-amount))
+    (dispute-rate (if (> new-completed u0) (/ (* new-disputed u100) new-completed) u0))
+    (on-time-rate (if (> new-completed u0) (/ (* new-on-time u100) new-completed) u100))
+    (new-rating (if (< dispute-rate u20) (if (> on-time-rate u80) u100 (+ u50 (/ on-time-rate u2))) (if (> dispute-rate u80) u1 (- u50 dispute-rate))))
+  )
+    (map-set contractor-ratings
+      { contractor: contractor }
+      {
+        total-projects: (get total-projects current-rating),
+        completed-milestones: new-completed,
+        disputed-milestones: new-disputed,
+        on-time-completions: new-on-time,
+        total-value: new-value,
+        rating: new-rating
+      }
+    )
+  )
+)
+
+(define-private (update-verifier-rating (verifier principal) (dispute-resolved bool) (decision-upheld bool))
+  (let (
+    (current-rating (default-to { total-verifications: u0, disputed-decisions: u0, upheld-decisions: u0, response-time-avg: u0, rating: u50 }
+                    (map-get? verifier-ratings { verifier: verifier })))
+    (new-verifications (+ (get total-verifications current-rating) u1))
+    (new-disputed (if dispute-resolved (+ (get disputed-decisions current-rating) u1) (get disputed-decisions current-rating)))
+    (new-upheld (if (and dispute-resolved decision-upheld) (+ (get upheld-decisions current-rating) u1) (get upheld-decisions current-rating)))
+    (accuracy-rate (if (> new-disputed u0) (/ (* new-upheld u100) new-disputed) u100))
+    (new-rating (if (> accuracy-rate u80) u100 (/ accuracy-rate u2)))
+  )
+    (map-set verifier-ratings
+      { verifier: verifier }
+      {
+        total-verifications: new-verifications,
+        disputed-decisions: new-disputed,
+        upheld-decisions: new-upheld,
+        response-time-avg: (get response-time-avg current-rating),
+        rating: new-rating
+      }
+    )
+  )
+)
+
+(define-read-only (get-contractor-rating (contractor principal))
+  (map-get? contractor-ratings { contractor: contractor })
+)
+
+(define-read-only (get-verifier-rating (verifier principal))
+  (map-get? verifier-ratings { verifier: verifier })
+)
+
+(define-read-only (is-trusted-contractor (contractor principal) (min-rating uint))
+  (match (map-get? contractor-ratings { contractor: contractor })
+    rating (>= (get rating rating) min-rating)
+    false
+  )
+)
+
+(define-read-only (is-trusted-verifier (verifier principal) (min-rating uint))
+  (match (map-get? verifier-ratings { verifier: verifier })
+    rating (>= (get rating rating) min-rating)
+    false
+  )
+)
