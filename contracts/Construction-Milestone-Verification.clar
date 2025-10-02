@@ -425,3 +425,109 @@
     false
   )
 )
+
+(define-data-var next-amendment-id uint u1)
+
+(define-map milestone-amendments
+  { amendment-id: uint }
+  {
+    project-id: uint,
+    milestone-id: uint,
+    proposer: principal,
+    new-amount: (optional uint),
+    new-deadline: (optional uint),
+    new-description: (optional (string-ascii 100)),
+    owner-approved: bool,
+    contractor-approved: bool,
+    verifier-approved: bool,
+    status: (string-ascii 20),
+    created-at: uint,
+    executed-at: (optional uint)
+  }
+)
+
+(define-public (propose-milestone-amendment (project-id uint) (milestone-id uint) (new-amount (optional uint)) (new-deadline (optional uint)) (new-description (optional (string-ascii 100))))
+  (let (
+    (project (unwrap! (map-get? projects { project-id: project-id }) ERR-NOT-FOUND))
+    (milestone (unwrap! (map-get? milestones { project-id: project-id, milestone-id: milestone-id }) ERR-NOT-FOUND))
+    (amendment-id (var-get next-amendment-id))
+  )
+    (asserts! (or (is-eq tx-sender (get owner project)) (or (is-eq tx-sender (get contractor project)) (is-eq tx-sender (get verifier project)))) ERR-UNAUTHORIZED)
+    (asserts! (is-eq (get status milestone) "pending") ERR-INVALID-STATE)
+    (asserts! (or (is-some new-amount) (or (is-some new-deadline) (is-some new-description))) ERR-INVALID-MILESTONE)
+    
+    (map-set milestone-amendments
+      { amendment-id: amendment-id }
+      {
+        project-id: project-id,
+        milestone-id: milestone-id,
+        proposer: tx-sender,
+        new-amount: new-amount,
+        new-deadline: new-deadline,
+        new-description: new-description,
+        owner-approved: (is-eq tx-sender (get owner project)),
+        contractor-approved: (is-eq tx-sender (get contractor project)),
+        verifier-approved: (is-eq tx-sender (get verifier project)),
+        status: "pending",
+        created-at: stacks-block-height,
+        executed-at: none
+      }
+    )
+    
+    (var-set next-amendment-id (+ amendment-id u1))
+    (ok amendment-id)
+  )
+)
+
+(define-public (approve-amendment (amendment-id uint))
+  (let (
+    (amendment (unwrap! (map-get? milestone-amendments { amendment-id: amendment-id }) ERR-NOT-FOUND))
+    (project (unwrap! (map-get? projects { project-id: (get project-id amendment) }) ERR-NOT-FOUND))
+    (is-owner (is-eq tx-sender (get owner project)))
+    (is-contractor (is-eq tx-sender (get contractor project)))
+    (is-verifier (is-eq tx-sender (get verifier project)))
+  )
+    (asserts! (or is-owner (or is-contractor is-verifier)) ERR-UNAUTHORIZED)
+    (asserts! (is-eq (get status amendment) "pending") ERR-INVALID-STATE)
+    
+    (let (
+      (updated-amendment (merge amendment {
+        owner-approved: (if is-owner true (get owner-approved amendment)),
+        contractor-approved: (if is-contractor true (get contractor-approved amendment)),
+        verifier-approved: (if is-verifier true (get verifier-approved amendment))
+      }))
+    )
+      (if (and (get owner-approved updated-amendment) (and (get contractor-approved updated-amendment) (get verifier-approved updated-amendment)))
+        (try! (execute-amendment amendment-id updated-amendment))
+        (map-set milestone-amendments { amendment-id: amendment-id } updated-amendment)
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-private (execute-amendment (amendment-id uint) (amendment {project-id: uint, milestone-id: uint, proposer: principal, new-amount: (optional uint), new-deadline: (optional uint), new-description: (optional (string-ascii 100)), owner-approved: bool, contractor-approved: bool, verifier-approved: bool, status: (string-ascii 20), created-at: uint, executed-at: (optional uint)}))
+  (let (
+    (milestone (unwrap! (map-get? milestones { project-id: (get project-id amendment), milestone-id: (get milestone-id amendment) }) ERR-NOT-FOUND))
+    (updated-milestone (merge milestone {
+      amount: (default-to (get amount milestone) (get new-amount amendment)),
+      deadline: (default-to (get deadline milestone) (get new-deadline amendment)),
+      description: (default-to (get description milestone) (get new-description amendment))
+    }))
+  )
+    (map-set milestones { project-id: (get project-id amendment), milestone-id: (get milestone-id amendment) } updated-milestone)
+    (map-set milestone-amendments
+      { amendment-id: amendment-id }
+      (merge amendment { status: "executed", executed-at: (some stacks-block-height) })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-amendment (amendment-id uint))
+  (map-get? milestone-amendments { amendment-id: amendment-id })
+)
+
+(define-read-only (get-next-amendment-id)
+  (var-get next-amendment-id)
+)
