@@ -7,6 +7,12 @@
 (define-constant ERR-MILESTONE-NOT-READY (err u105))
 (define-constant ERR-INVALID-MILESTONE (err u106))
 
+(define-constant MIN-BOND-PERCENTAGE u10)
+(define-constant ERR-BOND-EXISTS (err u300))
+(define-constant ERR-INSUFFICIENT-BOND (err u301))
+(define-constant ERR-NO-BOND (err u302))
+(define-constant ERR-BOND-LOCKED (err u303))
+
 (define-data-var next-claim-id uint u1)
 (define-constant INSURANCE-FUND (as-contract tx-sender))
 (define-constant ERR-INSURANCE-EXISTS (err u200))
@@ -530,4 +536,88 @@
 
 (define-read-only (get-next-amendment-id)
   (var-get next-amendment-id)
+)
+
+(define-map milestone-bonds
+  { project-id: uint, milestone-id: uint }
+  {
+    contractor: principal,
+    bond-amount: uint,
+    staked-at: uint,
+    status: (string-ascii 20)
+  }
+)
+
+(define-public (stake-performance-bond (project-id uint) (milestone-id uint))
+  (let (
+    (project (unwrap! (map-get? projects { project-id: project-id }) ERR-NOT-FOUND))
+    (milestone (unwrap! (map-get? milestones { project-id: project-id, milestone-id: milestone-id }) ERR-NOT-FOUND))
+    (required-bond (/ (* (get amount milestone) MIN-BOND-PERCENTAGE) u100))
+  )
+    (asserts! (is-eq tx-sender (get contractor project)) ERR-UNAUTHORIZED)
+    (asserts! (is-none (map-get? milestone-bonds { project-id: project-id, milestone-id: milestone-id })) ERR-BOND-EXISTS)
+    (asserts! (is-eq (get status milestone) "pending") ERR-INVALID-STATE)
+    
+    (try! (stx-transfer? required-bond tx-sender (as-contract tx-sender)))
+    
+    (map-set milestone-bonds
+      { project-id: project-id, milestone-id: milestone-id }
+      {
+        contractor: tx-sender,
+        bond-amount: required-bond,
+        staked-at: stacks-block-height,
+        status: "active"
+      }
+    )
+    (ok required-bond)
+  )
+)
+
+(define-public (return-performance-bond (project-id uint) (milestone-id uint))
+  (let (
+    (bond (unwrap! (map-get? milestone-bonds { project-id: project-id, milestone-id: milestone-id }) ERR-NO-BOND))
+    (milestone (unwrap! (map-get? milestones { project-id: project-id, milestone-id: milestone-id }) ERR-NOT-FOUND))
+  )
+    (asserts! (is-eq (get status bond) "active") ERR-BOND-LOCKED)
+    (asserts! (is-eq (get status milestone) "paid") ERR-INVALID-STATE)
+    
+    (try! (as-contract (stx-transfer? (get bond-amount bond) tx-sender (get contractor bond))))
+    
+    (map-set milestone-bonds
+      { project-id: project-id, milestone-id: milestone-id }
+      (merge bond { status: "returned" })
+    )
+    (ok true)
+  )
+)
+
+(define-public (forfeit-performance-bond (project-id uint) (milestone-id uint))
+  (let (
+    (project (unwrap! (map-get? projects { project-id: project-id }) ERR-NOT-FOUND))
+    (bond (unwrap! (map-get? milestone-bonds { project-id: project-id, milestone-id: milestone-id }) ERR-NO-BOND))
+    (milestone (unwrap! (map-get? milestones { project-id: project-id, milestone-id: milestone-id }) ERR-NOT-FOUND))
+  )
+    (asserts! (is-eq tx-sender (get owner project)) ERR-UNAUTHORIZED)
+    (asserts! (is-eq (get status bond) "active") ERR-BOND-LOCKED)
+    (asserts! (or (> stacks-block-height (get deadline milestone)) (is-eq (get status milestone) "rejected")) ERR-INVALID-STATE)
+    
+    (try! (as-contract (stx-transfer? (get bond-amount bond) tx-sender (get owner project))))
+    
+    (map-set milestone-bonds
+      { project-id: project-id, milestone-id: milestone-id }
+      (merge bond { status: "forfeited" })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-performance-bond (project-id uint) (milestone-id uint))
+  (map-get? milestone-bonds { project-id: project-id, milestone-id: milestone-id })
+)
+
+(define-read-only (calculate-required-bond (project-id uint) (milestone-id uint))
+  (match (map-get? milestones { project-id: project-id, milestone-id: milestone-id })
+    milestone (ok (/ (* (get amount milestone) MIN-BOND-PERCENTAGE) u100))
+    ERR-NOT-FOUND
+  )
 )
